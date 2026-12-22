@@ -1,13 +1,84 @@
 """One Small Slurp for Dogkind"""
-from PIL import Image, ImageDraw
-import math, random
+import math, random, struct, zlib
 from pathlib import Path
 
 r=random.Random(37)
 I='#2B2438'; N='#23263A'; C='#FFF0D2'; W='#FFFCED'; O='#ED913E'
 R='#DA493D'; G='#FFD45D'; B='#C98F3D'; S='#96ACB4'; T='#348B99'
-im=Image.new('RGB',(2048,2048),N)
-d=ImageDraw.Draw(im)
+SIZE = 2048
+STRIDE = SIZE * 3
+
+class Canvas:
+    def __init__(self, color):
+        self.data = bytearray.fromhex(color[1:]) * SIZE**2
+
+    def copy(self):
+        return self.data.copy()
+
+    def span(self, y, left, right, rgb):
+        left, right = max(left, 0), min(right, SIZE)
+        if left < right and 0 <= y < SIZE:
+            start = y * STRIDE
+            self.data[start+3*left:start+3*right] = rgb * (right-left)
+
+    def polygon(self, points, fill):
+        rgb = bytes.fromhex(fill[1:])
+        rows = {}
+        for (x,y), (a,b) in zip(points, points[1:]+points[:1]):
+            if y == b:
+                continue
+            slope = (a-x)/(b-y)
+            for j in range(max(0,min(y,b)), min(SIZE,max(y,b))):
+                rows.setdefault(j, []).append(math.ceil(x+(j+.5-y)*slope-.5))
+        for j, xs in rows.items():
+            xs.sort()
+            for left, right in zip(xs[::2], xs[1::2]):
+                self.span(j, left, right, rgb)
+
+    def line(self, points, color, width, joint='curve'):
+        rgb = bytes.fromhex(color[1:])
+        radius = width/2
+        # Each segment already covers the next one's starting cap.
+        first = 0
+        for (x,y), (a,b) in zip(points, points[1:]):
+            count = max(1, math.ceil(3*math.hypot(a-x,b-y)/width))
+            for i in range(first,count+1):
+                cx, cy = x+(a-x)*i/count, y+(b-y)*i/count
+                for j in range(math.ceil(cy-radius), math.floor(cy+radius)+1):
+                    dx = math.sqrt(max(0, radius**2-(j-cy)**2))
+                    self.span(j, math.ceil(cx-dx), math.floor(cx+dx)+1, rgb)
+            first = 1
+
+    def rounded_rectangle(self, box, radius, fill, outline, width):
+        x,y,a,b = box
+        def perimeter(inset):
+            points = []
+            k = min(radius,(a-x)/2,(b-y)/2)
+            for corner,(u,v) in enumerate([(a-k,b-k),(x+k,b-k),(x+k,y+k),(a-k,y+k)]):
+                for i in range(17):
+                    t = (corner+i/16)*math.pi/2
+                    points.append((round(u+(k-inset)*math.cos(t)),
+                                   round(v+(k-inset)*math.sin(t))))
+            return points + points[:1]
+        self.polygon(perimeter(0), fill)
+        self.line(perimeter(width/2), outline, width)
+
+    def restore_outside_ellipse(self, base, box):
+        x,y,a,b = box
+        cx,cy = (x+a)/2,(y+b)/2
+        for j in range(SIZE):
+            start = j*STRIDE
+            end = start+STRIDE
+            if j < y or j > b:
+                self.data[start:end] = base[start:end]
+                continue
+            dx = (a-x)/2*math.sqrt(1-((j-cy)/(cy-y))**2)
+            left = start+3*max(0,math.ceil(cx-dx))
+            right = start+3*min(SIZE,math.floor(cx+dx)+1)
+            self.data[start:left] = base[start:left]
+            self.data[right:end] = base[right:end]
+
+im=d=Canvas(N)
 
 def draw(p,c,w=0,f=None):
     q=[(round(x*2),round(y*2)) for x,y in p]
@@ -86,9 +157,8 @@ path(1060,267,967,246,914,271,894,309,874,325,797,301,781,352,770,383,836,379,81
 path(849,458,926,468,927,512,998,520,1020,563,938,576,918,638,880,618,907,545,853,529,831,514,821,478,849,458,f=land,w=0)
 for x,y in [(702,359),(900,370),(757,536),(947,487)]:
     path(x,y,x+66,y-39,x+116,y+1,x+195,y-55,x+132,y+14,x+86,y-14,x,y,f='#DEEFE0',w=0)
-mask=Image.new('L',im.size)
-ImageDraw.Draw(mask).ellipse((810,116,2130,1436),255)
-im.paste(base,mask=mask.point(lambda x:255-x))
+im.restore_outside_ellipse(base,(810,116,2130,1436))
+del base
 
 # Tether, pack and floating suit
 tube((0,903,202,1001,97,742,261,823,394,903,438,904,494,748),S,19)
@@ -220,19 +290,46 @@ for x,y,a in [(212,596,11),(224,624,6),(915,654,15),(946,617,6),(724,225,12),(75
     oval(x,y,a,a,O,w=3)
     oval(x-a*.3,y-a*.4,a*.26,a*.26,W,w=0)
 
-# Paper tooth and indexed print
-im=im.resize((1024,1024),Image.Resampling.LANCZOS)
-grain=Image.frombytes('L',im.size,r.randbytes(1024**2))
-im=Image.blend(im,grain.convert('RGB'),.035).quantize(256,Image.Quantize.FASTOCTREE)
+def downsample(data):
+    result = bytearray()
+    noise = iter(r.randbytes(1024**2))
+    for start in range(0,len(data),2*STRIDE):
+        top = data[start:start+STRIDE]
+        bottom = data[start+STRIDE:start+2*STRIDE]
+        for i in range(0,STRIDE,6):
+            # Blend 96.5% of the four-pixel mean with 3.5% grayscale.
+            grain = next(noise)*140
+            for j in range(i,i+3):
+                total = top[j]+top[j+3]+bottom[j]+bottom[j+3]
+                result.append((965*total+grain+2000)//4000)
+    return result
+
+def chunk(kind, data):
+    return (struct.pack('>I',len(data))+kind+data+
+            struct.pack('>I',zlib.crc32(kind+data)))
+
+def encode(pixels):
+    header = struct.pack('>IIBBBBB',1024,1024,8,2,0,0,0)
+    for step in (4,8,16,32,64,128):
+        table = bytes(min(255,(v+step//2)//step*step) for v in range(256))
+        rgb = pixels.translate(table)
+        rows = b''.join(b'\0'+rgb[i:i+3072] for i in range(0,len(rgb),3072))
+        png = (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+
+               chunk(b'IDAT',zlib.compress(rows,6))+chunk(b'IEND',b''))
+        if len(png) <= 1024**2:
+            return png
+    raise ValueError('PNG exceeds 1 MiB')
+
+png = encode(downsample(im.data))
 out=Path('/output/entry.png')
 try:
     out.parent.mkdir(exist_ok=True,parents=True)
-    im.save(out,optimize=True)
+    out.write_bytes(png)
 except OSError:
     out=Path('entry.png')
-    im.save(out,optimize=True)
+    out.write_bytes(png)
 try:
-    im.save(Path(__file__).with_name('preview.png'),optimize=True)
+    Path(__file__).with_name('preview.png').write_bytes(png)
 except OSError:
     pass
-print(out, Image.open(out).size, out.stat().st_size,'bytes')
+print(out, (1024,1024), out.stat().st_size,'bytes')

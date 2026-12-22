@@ -10,9 +10,9 @@ A blissfully oblivious space corgi slurps one noodle so long it has completed
 an entire orbit around his head, a narutomaki fish cake stuck to his nose,
 Earth drifting past the porthole behind him.
 
-`main.py` draws the whole 1024x1024 illustration procedurally with PIL —
-flat hand-drawn shapes, ink contours, paper grain, no external assets — and
-writes it to `/output/entry.png`.
+`main.py` draws the whole 1024x1024 illustration procedurally with a pure
+Python standard-library renderer — flat hand-drawn shapes, ink contours,
+paper grain, no external assets — and writes it to `/output/entry.png`.
 
 Run it with:
 
